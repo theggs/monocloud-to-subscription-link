@@ -118,7 +118,7 @@ class MonoCloudTests(unittest.TestCase):
         for response in (
             httpx.Response(200, text="private-non-json"),
             httpx.Response(200, json={"unknown": []}),
-            httpx.Response(200, json=[{"password": "test-node-secret"}]),
+            httpx.Response(200, json=[None]),
         ):
             with self.subTest(response=response):
                 api = self.client(response)

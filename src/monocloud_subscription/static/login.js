@@ -111,7 +111,6 @@ function renderAccount(m) {
     meta = "账户已验证，但目前没有可用套餐。";
   } else {
     pill(s.node_count === 0 ? "没有可用节点" : "已验证", s.node_count === 0 ? "warn" : "ok");
-    meta = `${s.plan_names.join("、")} · ${s.node_count} 个 Shadowsocks 节点`;
   }
   if (m.needLogin && !m.oauth && s) pill("暂时无法登录", "err");
   $("account-title").textContent = title;
@@ -119,7 +118,7 @@ function renderAccount(m) {
   show("account-meta", Boolean(meta));
 
   const updated = new Date(s?.refreshed_at ?? NaN);
-  const hasRefreshTime = !state.relogin && Number.isFinite(updated.getTime());
+  const hasRefreshTime = m.hasSession && !state.relogin && Number.isFinite(updated.getTime());
   if (hasRefreshTime) {
     const timestamp = $("account-refreshed-at");
     timestamp.dateTime = s.refreshed_at;
@@ -294,7 +293,7 @@ refreshButton.addEventListener("click", async () => {
     if (!response.ok) throw new Error("refresh unavailable");
     state.status = await response.json();
   } catch {
-    state.status = { ...state.status, account_state: "unavailable", refreshed_at: new Date().toISOString() };
+    state.status = { ...state.status, account_state: "unavailable" };
   } finally {
     state.refreshing = false;
     render();

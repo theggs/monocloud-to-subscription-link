@@ -4,6 +4,7 @@ import base64
 import secrets
 from dataclasses import replace
 from datetime import UTC, datetime
+from html import escape
 from importlib.resources import files
 from urllib.parse import urlsplit
 
@@ -74,7 +75,9 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     resources = files("monocloud_subscription").joinpath("static")
-    store = TokenStore(config.token_file)
+    store = TokenStore(
+        config.token_file, legacy_refresh_file=config.data_dir / "account-refresh.json"
+    )
     subscriptions = SubscriptionStore(config.data_dir / "subscription.json")
     subscriptions.load()  # Initialize once before concurrent requests can arrive.
 
@@ -167,20 +170,75 @@ def create_app(
         )
         return HTMLResponse(page.replace("<!-- CLIENT_GUIDES -->", guide))
 
+    @app.get("/node-details", response_class=HTMLResponse)
+    def node_details():
+        details = []
+        try:
+            with httpx.Client(transport=transport) as http:
+                plans, _ = fetch_subscription_catalog(
+                    config, http, node_details=details
+                )
+        except AuthenticationError:
+            content = (
+                '<p class="alert err">请返回管理页，登录 MonoCloud 账户后再查看。</p>'
+            )
+        except MonoCloudError:
+            content = '<p class="alert err">暂时无法读取节点详情，请稍后重试。</p>'
+        else:
+            sections = []
+            for plan in plans:
+                rows = [node for node in details if node.service_id == plan.service_id]
+                body = (
+                    "".join(
+                        f'<tr><th scope="row">{escape(node.name)}</th>'
+                        '<td class="node-source" data-label="来源">'
+                        f"{'旧版接口' if node.source == 'legacy' else '新版接口'}</td>"
+                        '<td class="node-status" data-label="状态">'
+                        f'<span class="status {"ok" if node.exportable else "warn"}">'
+                        f"{'正常' if node.exportable else '异常'}</span></td>"
+                        f'<td class="node-reason" data-label="说明">{escape(node.reason)}</td></tr>'
+                        for node in rows
+                    )
+                    or '<tr><td colspan="4">当前套餐没有节点。</td></tr>'
+                )
+                sections.append(
+                    f'<section class="panel node-plan"><div class="ph"><h2>{escape(plan.name)}</h2></div>'
+                    '<div class="pb"><table class="node-table"><colgroup>'
+                    '<col class="col-name"><col class="col-source">'
+                    '<col class="col-status"><col class="col-reason"></colgroup><thead><tr>'
+                    '<th scope="col">节点</th><th scope="col">来源</th>'
+                    '<th scope="col">状态</th><th scope="col">说明</th>'
+                    f"</tr></thead><tbody>{body}</tbody></table></div></section>"
+                )
+            content = "".join(sections) or '<p class="txt">当前没有可用套餐。</p>'
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<title>套餐和节点详情 · MonoCloud 订阅</title>"
+            '<link rel="stylesheet" href="assets/login.css">'
+            '<link rel="stylesheet" href="assets/node-details.css"></head><body>'
+            '<header class="bar"><a class="logo" href="./">返回订阅管理</a></header>'
+            '<main class="node-details"><h1>套餐和节点详情</h1>'
+            '<p class="lead">按套餐列出全部节点。状态表示配置兼容情况，未进行连通性检测。</p>'
+            f"{content}</main></body></html>"
+        )
+
     @app.get("/assets/{name}")
     def asset(name: str):
         types = {
             "login.css": "text/css",
             "login.js": "text/javascript",
             "favicon.svg": "image/svg+xml",
+            "node-details.css": "text/css",
         }
         if name not in types:
             return error("not_found", 404)
         return Response(resources.joinpath(name).read_bytes(), media_type=types[name])
 
-    def account_status(verify: bool, *, include_nodes: bool = False):
+    def _account_status(verify: bool, *, include_nodes: bool = False):
         try:
-            token = store.load()
+            session = store.load_session()
+            token = session.access_token
         except ValueError:
             token = None
         result = {
@@ -189,6 +247,9 @@ def create_app(
             ),
             "token_saved": token is not None,
         }
+        refreshed_at = session.refreshed_at if token is not None else None
+        if refreshed_at is not None:
+            result["refreshed_at"] = refreshed_at
         if not verify:
             return result
         state = "signed_out"
@@ -216,12 +277,35 @@ def create_app(
                     state = "unavailable"
             except MonoCloudError:
                 state = "unavailable"
+        # Authentication can invalidate or rotate the saved session during I/O.
+        try:
+            session = store.load_session()
+        except ValueError:
+            session = None
+        result["token_saved"] = session is not None
+        result.pop("refreshed_at", None)
+        if session is not None and session.refreshed_at is not None:
+            result["refreshed_at"] = session.refreshed_at
         result.update(account_state=state, plan_count=len(names), plan_names=names)
         if include_nodes:
-            result.update(
-                node_count=node_count, refreshed_at=datetime.now(UTC).isoformat()
-            )
+            result["node_count"] = node_count
+            if state == "connected" and session is not None:
+                refreshed_at = datetime.now(UTC).isoformat()
+                try:
+                    store.save_session(replace(session, refreshed_at=refreshed_at))
+                except ValueError:
+                    return error("refresh_time_save_failed", 500)
+                result["refreshed_at"] = refreshed_at
         return result
+
+    def account_status(verify: bool, *, include_nodes: bool = False):
+        if not verify:
+            # Atomic session files make local reads consistent without waiting
+            # for unrelated upstream requests to release the account lock.
+            return _account_status(False)
+        # Serialize refresh metadata with account login and token rotation.
+        with store.locked():
+            return _account_status(verify, include_nodes=include_nodes)
 
     @app.get("/api/status")
     def status(verify: bool = False):
@@ -249,7 +333,8 @@ def create_app(
         except MonoCloudError:
             return error("upstream_unavailable", 502)
         try:
-            store.save_session(session)
+            with store.locked():
+                store.save_session(session)
         except ValueError:
             return error("token_save_failed", 500)
         return {"token_saved": True}

@@ -153,12 +153,29 @@ class V2Tests(unittest.TestCase):
                                         "servers": [
                                             {"protocol": "monolite"},
                                             SERVER,
+                                            {**SERVER, "params": {"method": ""}},
                                             {"protocol": "papaya"},
                                         ],
                                     }
                                 ],
                             )
                         },
+                    )
+                if request.url.path.startswith("/api/shadowsocks/"):
+                    self.assertEqual(
+                        request.headers["Authorization"], "Bearer new-access"
+                    )
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "alias": "Legacy extra",
+                                "hostname": "legacy.example.invalid",
+                                "port": 8443,
+                                "encryption": "chacha20-ietf-poly1305",
+                                "password": "synthetic-legacy-password",
+                            }
+                        ],
                     )
                 if request.url.path.endswith("update.json"):
                     self.assertNotIn("Authorization", request.headers)
@@ -185,9 +202,13 @@ class V2Tests(unittest.TestCase):
                 httpx.Client(transport=httpx.MockTransport(handler)) as http,
             ):
                 result = yaml.safe_load(generate_subscription(config, http))
-            self.assertEqual(len(result["proxies"]), 1)
+            self.assertEqual(len(result["proxies"]), 2)
             self.assertEqual(
                 result["proxies"][0]["password"], "synthetic-node-password"
+            )
+            self.assertEqual(result["proxies"][1]["name"], "Legacy extra")
+            self.assertEqual(
+                result["proxy-groups"][1]["proxies"], ["Example node", "Legacy extra"]
             )
             self.assertEqual(store.load_session().refresh_token, "new-refresh")
 
@@ -199,7 +220,12 @@ class V2Tests(unittest.TestCase):
         )
 
     def client(self, handler, **options):
-        http = httpx.Client(transport=httpx.MockTransport(handler))
+        def transport(request):
+            if request.url.path.startswith("/api/shadowsocks/"):
+                return httpx.Response(200, json=[])
+            return handler(request)
+
+        http = httpx.Client(transport=httpx.MockTransport(transport))
         self.addCleanup(http.close)
         return MonoCloudClient(self.settings(**options), http)
 
@@ -231,6 +257,129 @@ class V2Tests(unittest.TestCase):
             ("123", "node.example.invalid", "aes-128-gcm"),
         )
         self.assertNotIn("synthetic-node-password", repr(nodes))
+
+    def test_legacy_supplement_preserves_plans_credentials_and_v2_names(self):
+        paths = []
+        legacy = {
+            "alias": "Old name",
+            "hostname": SERVER["host"].upper() + ".",
+            "port": SERVER["port"],
+            "encryption": SERVER["params"]["method"],
+            "password": SERVER["auth"]["password"],
+        }
+
+        def handler(request):
+            paths.append(request.url.path)
+            self.assertEqual(request.headers["X-Client-Version"], "1.6.5")
+            if request.url.path == "/api/v2/servers":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "service_id": 123,
+                                "servers": [
+                                    SERVER,
+                                    {
+                                        **SERVER,
+                                        "alias": "Missing cipher",
+                                        "params": {"method": ""},
+                                    },
+                                    {
+                                        "protocol": "monolite",
+                                        "alias": "Private protocol",
+                                    },
+                                ],
+                            },
+                            {"service_id": 456, "servers": []},
+                        ]
+                    },
+                )
+            if request.url.path == "/api/shadowsocks/123":
+                extra = {**legacy, "alias": "Extra SS", "hostname": "extra.invalid"}
+                return httpx.Response(
+                    200,
+                    json=[
+                        legacy,
+                        extra,
+                        extra,
+                        {
+                            **legacy,
+                            "alias": "Other credentials",
+                            "password": "another-secret",
+                        },
+                        {**legacy, "enable": False},
+                        {**legacy, "alias": "Missing cipher", "encryption": ""},
+                        {
+                            **legacy,
+                            "alias": "Unsupported cipher",
+                            "encryption": "unknown",
+                        },
+                    ],
+                )
+            self.assertEqual(request.url.path, "/api/shadowsocks/456")
+            return httpx.Response(200, json=[legacy])
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            api = MonoCloudClient(self.settings(), http)
+            nodes = api.fetch_all_nodes("synthetic-token", ["123", "456", "123"])
+        self.assertEqual(
+            paths, ["/api/v2/servers", "/api/shadowsocks/123", "/api/shadowsocks/456"]
+        )
+        self.assertEqual(
+            [(n.service_id, n.name) for n in nodes],
+            [
+                ("123", "Example node"),
+                ("123", "Extra SS"),
+                ("123", "Other credentials"),
+                ("456", "Old name"),
+            ],
+        )
+        self.assertEqual(len(api.node_details), 7)
+        self.assertEqual(
+            [(d.name, getattr(d, "source", None)) for d in api.node_details],
+            [
+                ("Example node", "v2"),
+                ("Missing cipher", "v2"),
+                ("Private protocol", "v2"),
+                ("Extra SS", "legacy"),
+                ("Other credentials", "legacy"),
+                ("Unsupported cipher", "legacy"),
+                ("Old name", "legacy"),
+            ],
+        )
+        self.assertEqual(api.node_counts["total_node_count"], 7)
+        self.assertEqual(api.node_counts["skipped_ss_node_count"], 2)
+        self.assertIn(
+            "该节点未提供 Shadowsocks 加密算法，无法生成配置。",
+            [d.reason for d in api.node_details],
+        )
+        self.assertIn(
+            "该节点使用的 Shadowsocks 加密算法暂不受支持，无法生成配置。",
+            [d.reason for d in api.node_details],
+        )
+
+    def test_legacy_catalog_errors_do_not_silently_drop_supplement(self):
+        for response in (
+            httpx.Response(500, text="private-upstream-body"),
+            httpx.Response(200, json={"unexpected": []}),
+            httpx.Response(200, json=[None]),
+        ):
+            with self.subTest(status=response.status_code):
+
+                def handler(request):
+                    if request.url.path == "/api/v2/servers":
+                        return httpx.Response(
+                            200,
+                            json={"data": [{"service_id": 123, "servers": [SERVER]}]},
+                        )
+                    return response
+
+                with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+                    api = MonoCloudClient(self.settings(), http)
+                    with self.assertRaises(MonoCloudError) as caught:
+                        api.fetch_all_nodes("synthetic-token", ["123"])
+                self.assertNotIn("private-upstream-body", str(caught.exception))
 
     def test_encrypted_servers_are_decrypted_with_ephemeral_key(self):
         publics = []
@@ -286,7 +435,7 @@ class V2Tests(unittest.TestCase):
                     api.fetch_nodes("synthetic-token", "123")
                 self.assertNotIn("synthetic-node-password", str(caught.exception))
 
-    def test_unsupported_node_options_are_not_silently_discarded(self):
+    def test_unsupported_node_options_are_never_exported(self):
         for update in (
             {"protocol": None},
             {"udp_port": 8443},
@@ -296,18 +445,85 @@ class V2Tests(unittest.TestCase):
             {"params": {"method": "aes-128-gcm", "plugin": "not-supported"}},
         ):
             with self.subTest(update=update):
-                api = self.client(
-                    lambda r: httpx.Response(
-                        200,
-                        json={
-                            "data": [
-                                {"service_id": 123, "servers": [{**SERVER, **update}]},
-                            ]
-                        },
-                    )
-                )
+                with self.assertRaises(MonoCloudError):
+                    MonoCloudClient._v2_node({**SERVER, **update}, "123", 1)
+
+    def test_invalid_ss_is_isolated_and_counts_reset_for_each_catalog(self):
+        servers = [
+            SERVER,
+            {**SERVER, "params": {"method": ""}},
+            {"protocol": "monolite"},
+        ]
+        api = self.client(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"service_id": 123, "servers": servers},
+                        {"service_id": 999, "servers": [SERVER]},
+                    ]
+                },
+            )
+        )
+        for _ in range(2):
+            nodes = api.fetch_nodes("synthetic-token", "123")
+            self.assertEqual([node.name for node in nodes], ["Example node"])
+            self.assertEqual(
+                api.node_counts,
+                {
+                    "total_node_count": 3,
+                    "skipped_ss_node_count": 1,
+                    "unsupported_node_count": 1,
+                    "monolite_node_count": 1,
+                },
+            )
+
+    def test_invalid_catalog_structure_is_not_hidden_by_node_isolation(self):
+        for group in (
+            {"service_id": 123, "servers": None},
+            {"service_id": 123, "servers": [SERVER, {"protocol": None}]},
+        ):
+            with self.subTest(group=group):
+                api = self.client(lambda r: httpx.Response(200, json={"data": [group]}))
                 with self.assertRaises(MonoCloudError):
                     api.fetch_nodes("synthetic-token", "123")
+
+    def test_only_invalid_ss_and_unsupported_protocols_cannot_generate_config(self):
+        from monocloud_subscription.templates import parse_verified_template
+
+        def handler(request):
+            if request.url.path.startswith("/api/shadowsocks/"):
+                return httpx.Response(200, json=[])
+            if request.url.path == "/api/v2/services":
+                return httpx.Response(200, json={"data": SERVICES})
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "service_id": 123,
+                            "servers": [
+                                {**SERVER, "params": {"method": ""}},
+                                {"protocol": "monolite"},
+                            ],
+                        }
+                    ]
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = Config(root, root / "token.json", monocloud=self.settings())
+            TokenStore(config.token_file).save("synthetic-token")
+            with (
+                httpx.Client(transport=httpx.MockTransport(handler)) as http,
+                patch(
+                    "monocloud_subscription.subscription.fetch_template",
+                    return_value=parse_verified_template(TEMPLATE),
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "No available Shadowsocks"):
+                    generate_subscription(config, http)
 
     def test_login_returns_refreshable_session_without_secret_repr(self):
         api = self.client(
@@ -362,7 +578,9 @@ class V2Tests(unittest.TestCase):
                     )
                 )
                 with self.assertRaises(MonoCloudError):
-                    api.fetch_nodes("synthetic-token", "123")
+                    MonoCloudClient._v2_node(server, "123", 1)
+                self.assertEqual(api.fetch_nodes("synthetic-token", "123"), [])
+                self.assertEqual(api.node_counts["skipped_ss_node_count"], 1)
         password = encoded(bytes(range(16)))
         server = {
             **SERVER,
@@ -393,6 +611,7 @@ class V2Tests(unittest.TestCase):
                         "access_token": "old-access",
                         "refresh_token": "old-refresh",
                         "expires_at": 1 if expired else time.time() + 3600,
+                        "refreshed_at": "2026-01-01T00:00:00+00:00",
                     }
                 )
             )
@@ -423,6 +642,9 @@ class V2Tests(unittest.TestCase):
                 api = MonoCloudClient(self.settings(), http, token_store=store)
                 self.assertEqual(api.fetch_plans("old-access")[0].name, "Example plan")
             self.assertEqual(store.load_session().refresh_token, "new-refresh")
+            self.assertEqual(
+                store.load_session().refreshed_at, "2026-01-01T00:00:00+00:00"
+            )
             self.assertEqual(seen.count("/oauth/token"), 1)
             self.assertEqual(seen.count("/api/v2/services"), 1 if expired else 2)
 

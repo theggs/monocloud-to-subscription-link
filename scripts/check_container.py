@@ -54,11 +54,12 @@ import time
 from pathlib import Path
 from monocloud_subscription.cli import main
 from monocloud_subscription.monocloud import MonoCloudClient
+from monocloud_subscription.tokens import Session
 def slow_login(self, email, password):
     Path('/data/inflight').touch()
     time.sleep(12)
-    return 'fixture-token-updated'
-MonoCloudClient.login = slow_login
+    return Session('fixture-token-updated')
+MonoCloudClient.login_session = slow_login
 raise SystemExit(main(['--config', '/config/config.toml', 'serve']))
 """
         compose = compose.replace(

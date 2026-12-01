@@ -17,6 +17,135 @@ from monocloud_subscription.web import create_app
 
 
 class LoginPageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_node_details_are_grouped_private_and_escaped(self):
+        self.config = replace(
+            self.config, monocloud=replace(self.config.monocloud, api_version="v2")
+        )
+        TokenStore(self.config.token_file).save("private-access-token")
+
+        def upstream(request):
+            if request.url.path.startswith("/api/shadowsocks/"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "alias": "Legacy SS",
+                            "hostname": "private-legacy.invalid",
+                            "port": 443,
+                            "encryption": "aes-128-gcm",
+                            "password": "private-legacy-password",
+                        }
+                    ]
+                    if request.url.path.endswith("/1")
+                    else [],
+                )
+            if request.url.path == "/api/v2/services":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": 1,
+                                "connectable": True,
+                                "plan": {"name": "Standard <plan>"},
+                            },
+                            {"id": 2, "connectable": True, "plan": {"name": "Premium"}},
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "service_id": 1,
+                            "servers": [
+                                {
+                                    "protocol": "monolite",
+                                    "alias": "Relay <img src=x>",
+                                    "host": "private-host.invalid",
+                                    "port": 443,
+                                    "auth": {
+                                        "server_key": "private-server-key",
+                                        "user_key": "private-user-key",
+                                    },
+                                    "params": {},
+                                },
+                                {
+                                    "protocol": "shadowsocks",
+                                    "alias": "Normal SS",
+                                    "host": "private-host.invalid",
+                                    "port": 443,
+                                    "params": {"method": "aes-128-gcm"},
+                                    "auth": {"password": "private-good-password"},
+                                },
+                            ],
+                        },
+                        {
+                            "service_id": 2,
+                            "servers": [
+                                {
+                                    "protocol": "shadowsocks",
+                                    "alias": "Bad SS",
+                                    "host": "private-host.invalid",
+                                    "port": 443,
+                                    "params": {"method": ""},
+                                    "auth": {"password": "private-node-password"},
+                                }
+                            ],
+                        },
+                    ]
+                },
+            )
+
+        app = create_app(
+            self.config,
+            admin_password="private-admin",
+            transport=httpx.MockTransport(upstream),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            self.assertEqual((await client.get("/node-details")).status_code, 401)
+            auth = ("admin", "private-admin")
+            page = await client.get("/", auth=auth)
+            self.assertIn('href="node-details"', page.text)
+            self.assertIn("查看套餐和节点详情", page.text)
+            response = await client.get("/node-details", auth=auth)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertIn("Standard &lt;plan&gt;", response.text)
+            self.assertIn("Relay &lt;img src=x&gt;", response.text)
+            self.assertIn("Premium", response.text)
+            self.assertIn("Bad SS", response.text)
+            self.assertIn("Normal SS", response.text)
+            self.assertIn(
+                '<td class="node-source" data-label="来源">新版接口</td>', response.text
+            )
+            self.assertIn(
+                '<td class="node-source" data-label="来源">旧版接口</td>', response.text
+            )
+            self.assertIn('<th scope="col">来源</th>', response.text)
+            self.assertNotIn('<th scope="col">协议</th>', response.text)
+            self.assertNotIn('class="node-origin"', response.text)
+            self.assertIn("正常", response.text)
+            self.assertIn("异常", response.text)
+            self.assertIn('<th scope="col">状态</th>', response.text)
+            self.assertIn('<th scope="col">说明</th>', response.text)
+            self.assertNotIn("状态与说明", response.text)
+            self.assertNotIn("可导出", response.text)
+            self.assertNotIn("未导出", response.text)
+            self.assertIn(
+                "该节点未提供 Shadowsocks 加密算法，无法生成配置。", response.text
+            )
+            self.assertIn("MonoLite", response.text)
+            self.assertIn(
+                "节点使用私有协议 MonoLite ，可能引起客户端报错。", response.text
+            )
+            self.assertIn("加密算法", response.text)
+            self.assertNotIn("private-", response.text)
+            self.assertNotIn("<img", response.text)
+
     async def test_v2_login_persists_refresh_state_without_returning_credentials(self):
         self.config = replace(
             self.config, monocloud=replace(self.config.monocloud, api_version="v2")
@@ -565,7 +694,7 @@ class SubscriptionWebTests(unittest.IsolatedAsyncioTestCase):
                 json=[
                     {
                         "hostname": "node.example.invalid",
-                        "port": 443,
+                        "port": 443 if name == "One" else 8443,
                         "encryption": "aes-128-gcm",
                         "password": "constructed-node-password",
                         "alias": name,
@@ -616,6 +745,26 @@ class VerifiedAccountTests(unittest.IsolatedAsyncioTestCase):
     setUp = LoginPageTests.setUp
     client = LoginPageTests.client
 
+    async def test_refresh_time_survives_reload_restart_and_clears_on_new_login(self):
+        TokenStore(self.config.token_file).save("constructed-token")
+        client = self.client(payload=[])
+        timestamp = (await client.post("/api/refresh", json={})).json()["refreshed_at"]
+        self.requests.clear()
+        self.assertEqual(
+            (await client.get("/api/status")).json().get("refreshed_at"), timestamp
+        )
+        restarted = self.client(payload={"access_token": "new-account-token"})
+        self.assertEqual(
+            (await restarted.get("/api/status")).json().get("refreshed_at"), timestamp
+        )
+        self.assertEqual(self.requests, [])
+        response = await restarted.post(
+            "/api/login",
+            json={"email": "new@example.invalid", "password": "synthetic-password"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("refreshed_at", (await restarted.get("/api/status")).json())
+
     async def test_local_page_is_network_free_until_manual_catalog_refresh(self):
         from monocloud_subscription.tokens import Session
 
@@ -633,6 +782,8 @@ class VerifiedAccountTests(unittest.IsolatedAsyncioTestCase):
                     200, json={"access_token": "new-token", "expires_in": 3600}
                 )
             self.assertEqual(request.headers["Authorization"], "Bearer new-token")
+            if path == "/api/shadowsocks/1":
+                return httpx.Response(200, json=[])
             if path == "/api/v2/services":
                 return httpx.Response(
                     200,
@@ -658,6 +809,11 @@ class VerifiedAccountTests(unittest.IsolatedAsyncioTestCase):
                                     "auth": {"password": "private-node-password"},
                                 },
                                 {"protocol": "monolite"},
+                                {
+                                    "protocol": "shadowsocks",
+                                    "params": {"method": ""},
+                                    "auth": {"password": "private-invalid-password"},
+                                },
                             ],
                         }
                     ]
@@ -697,6 +853,7 @@ class VerifiedAccountTests(unittest.IsolatedAsyncioTestCase):
                     ("POST", "/oauth/token"),
                     ("GET", "/api/v2/services"),
                     ("GET", "/api/v2/servers"),
+                    ("GET", "/api/shadowsocks/1"),
                 ],
             )
             self.assertEqual(store.load(), "new-token")
@@ -714,15 +871,14 @@ class VerifiedAccountTests(unittest.IsolatedAsyncioTestCase):
             (503, "unavailable"),
         ):
             with self.subTest(upstream_status=upstream_status):
+                TokenStore(self.config.token_file).save("constructed-token")
                 response = await self.client(
                     status=upstream_status,
                     payload={"message": "private-upstream-error"},
                 ).post("/api/refresh", json={})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["account_state"], state)
-                self.assertIsNotNone(
-                    datetime.fromisoformat(response.json()["refreshed_at"]).tzinfo
-                )
+                self.assertNotIn("refreshed_at", response.json())
                 self.assertNotIn("private-upstream-error", response.text)
 
     async def test_page_embeds_clash_mi_guide_with_optional_overlay(self):
@@ -794,12 +950,13 @@ class VerifiedAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("constructed-token", result.text)
         self.assertEqual(self.requests[0].url.path, "/api/service")
 
-    async def test_auth_rejection_expands_relogin_but_keeps_token(self):
+    async def test_auth_rejection_persists_relogin_without_rejected_token(self):
         TokenStore(self.config.token_file).save("constructed-token")
         result = await self.client(status=401).get("/api/status?verify=true")
         self.assertEqual(result.json()["account_state"], "expired")
-        self.assertTrue(result.json()["token_saved"])
-        self.assertEqual(TokenStore(self.config.token_file).load(), "constructed-token")
+        self.assertFalse(result.json()["token_saved"])
+        with self.assertRaises(ValueError):
+            TokenStore(self.config.token_file).load()
 
     async def test_upstream_outage_is_not_reported_as_expired_credentials(self):
         TokenStore(self.config.token_file).save("constructed-token")

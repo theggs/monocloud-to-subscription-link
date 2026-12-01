@@ -101,4 +101,5 @@ class SubscriptionTests(unittest.TestCase):
                 TokenStore(config.token_file).save("old-token")
                 with self.assertRaises(ValueError):
                     generate_subscription(config, http)
-                self.assertEqual(TokenStore(config.token_file).load(), "old-token")
+                with self.assertRaises(ValueError):
+                    TokenStore(config.token_file).load()

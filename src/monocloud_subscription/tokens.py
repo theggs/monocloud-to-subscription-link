@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from monocloud_subscription.account_state import RefreshTimeStore, valid_refresh_time
+
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -18,6 +20,7 @@ class Session:
     access_token: str = field(repr=False)
     refresh_token: str | None = field(default=None, repr=False)
     expires_at: float | None = None
+    refreshed_at: str | None = None
 
 
 def validate_session(session: Session) -> None:
@@ -35,6 +38,10 @@ def validate_session(session: Session) -> None:
             session.refresh_token is not None and not valid_token(session.refresh_token)
         )
         or not valid_expiry
+        or (
+            session.refreshed_at is not None
+            and not valid_refresh_time(session.refreshed_at)
+        )
     ):
         raise ValueError("Invalid saved account session.")
 
@@ -52,8 +59,11 @@ def valid_token(value: object) -> bool:
 
 
 class TokenStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, legacy_refresh_file: Path | None = None):
         self.path = path
+        self.legacy_refresh_file = (
+            legacy_refresh_file or path.parent / "account-refresh.json"
+        )
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(path.resolve()), threading.RLock())
 
@@ -83,10 +93,17 @@ class TokenStore:
             raise ValueError("Sign in again through the web interface.")
         if not isinstance(values, dict) or not valid_token(values.get("access_token")):
             raise ValueError("Invalid token file. Sign in through the web interface.")
+        # Explicit null marks a new account and must not restore old metadata.
+        refreshed_at = (
+            values["refreshed_at"]
+            if "refreshed_at" in values
+            else RefreshTimeStore(self.legacy_refresh_file).load()
+        )
         session = Session(
             values["access_token"],
             values.get("refresh_token"),
             values.get("expires_at"),
+            refreshed_at if valid_refresh_time(refreshed_at) else None,
         )
         try:
             validate_session(session)
@@ -105,7 +122,10 @@ class TokenStore:
 
     def _save_session(self, session: Session) -> None:
         validate_session(session)
-        values = {"access_token": session.access_token}
+        values = {
+            "access_token": session.access_token,
+            "refreshed_at": session.refreshed_at,
+        }
         if session.refresh_token is not None:
             values["refresh_token"] = session.refresh_token
         if session.expires_at is not None:

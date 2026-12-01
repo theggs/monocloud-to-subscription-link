@@ -1,9 +1,10 @@
 """Confirmed MonoCloud login and Shadowsocks node API operations."""
 
+import json
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from ipaddress import ip_address
 from urllib.parse import quote
 
@@ -24,7 +25,7 @@ def _normalize_node_host(value: object) -> str | None:
     if not isinstance(value, str) or "%" in value:
         return None
     try:
-        ip_address(value)
+        address = ip_address(value)
     except ValueError:
         try:
             hostname = value.encode("idna").decode("ascii")
@@ -36,7 +37,7 @@ def _normalize_node_host(value: object) -> str | None:
         ):
             return None
         return hostname
-    return value
+    return str(address)
 
 
 class MonoCloudError(ValueError):
@@ -60,8 +61,8 @@ class OAuthConfigurationError(MonoCloudError):
 class MonoCloudSettings:
     base_url: str = "https://api.bluecloudworks.com"
     # Compatibility identity confirmed by read-only requests; both are configurable.
-    user_agent: str = "MonocloudGO-1.5.0"
-    client_version: str = "1.5.0"
+    user_agent: str = "MonocloudGO-1.6.5"
+    client_version: str = "1.6.5"
     client_id: str = ""
     client_secret: str = field(default="", repr=False)
     api_version: str = "v2"
@@ -90,6 +91,16 @@ class Node:
     password: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class NodeDetail:
+    service_id: str
+    name: str
+    protocol: str
+    reason: str
+    exportable: bool = False
+    source: str = "v2"
+
+
 class MonoCloudClient:
     def __init__(
         self,
@@ -105,15 +116,14 @@ class MonoCloudClient:
         self.settings = settings
         self.http = http
         self.token_store = token_store
+        self.node_counts: dict[str, int] = {}
+        self.node_details: list[NodeDetail] = []
+        self._seen_nodes: set[tuple] = set()
 
     def _request(
         self, method: str, path: str, *, token=None, data=None, extra_headers=None
     ):
-        if (
-            token is None
-            or self.token_store is None
-            or self.settings.api_version == "legacy"
-        ):
+        if token is None or self.token_store is None:
             return self._send(
                 method, path, token=token, data=data, extra_headers=extra_headers
             )
@@ -125,6 +135,19 @@ class MonoCloudClient:
                 raise AuthenticationError(
                     "Invalid token. Sign in through the web interface."
                 ) from None
+            if self.settings.api_version == "legacy":
+                try:
+                    return self._send(
+                        method,
+                        path,
+                        token=session.access_token,
+                        data=data,
+                        extra_headers=extra_headers,
+                    )
+                except AuthenticationError as exc:
+                    if exc.status == 401 or exc.code in SIGN_OUT_REASONS:
+                        self._end_session()
+                    raise
             if (
                 session.expires_at is not None
                 and session.expires_at <= time.time() + 30
@@ -186,6 +209,7 @@ class MonoCloudClient:
     def _rotate(self, session: Session) -> Session:
         try:
             refreshed = self.refresh_session(session)
+            refreshed = replace(refreshed, refreshed_at=session.refreshed_at)
         except AuthenticationError:
             self._end_session()
             raise
@@ -380,53 +404,26 @@ class MonoCloudClient:
         if service_ids is None:
             service_ids = [plan.service_id for plan in self.fetch_plans(token)]
         if self.settings.api_version == "v2":
-            return self._fetch_v2_nodes(token, service_ids)
-        nodes = []
-        for service_id in dict.fromkeys(service_ids):
-            nodes.extend(self.fetch_nodes(token, service_id))
-        return nodes
+            service_ids = [self._service_id(service_id) for service_id in service_ids]
+            nodes = self._fetch_v2_nodes(token, service_ids)
+            return self._supplement_legacy_nodes(token, service_ids, nodes)
+        self._reset_catalog()
+        return self._supplement_legacy_nodes(token, service_ids, [])
 
     def fetch_nodes(self, token: str, service_id: str) -> list[Node]:
         if not service_id.strip():
             raise MonoCloudError("A service ID is required.")
-        if self.settings.api_version == "v2":
-            return self._fetch_v2_nodes(token, [service_id])
-        values = self._request(
-            "GET", f"/api/shadowsocks/{quote(service_id, safe='')}", token=token
-        )
-        if not isinstance(values, list):
-            raise MonoCloudError("Unexpected node response: expected a JSON array.")
-        nodes = []
-        for index, value in enumerate(values, start=1):
-            if not isinstance(value, dict):
-                raise MonoCloudError("Invalid node entry in MonoCloud response.")
-            if value.get("enable", True) in (False, 0):
-                continue
-            if any(
-                not isinstance(value.get(key), str) or not value[key].strip()
-                for key in ("hostname", "encryption", "password")
-            ):
-                raise MonoCloudError(
-                    "Node response is missing required connection fields."
-                )
-            port = value.get("port")
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise MonoCloudError("Node response has an invalid port.")
-            alias = value.get("alias")
-            name = (
-                alias if isinstance(alias, str) and alias.strip() else f"node-{index}"
-            )
-            nodes.append(
-                Node(
-                    service_id,
-                    name,
-                    value["hostname"],
-                    port,
-                    value["encryption"],
-                    value["password"],
-                )
-            )
-        return nodes
+        return self.fetch_all_nodes(token, [service_id])
+
+    def _reset_catalog(self) -> None:
+        self.node_details = []
+        self._seen_nodes = set()
+        self.node_counts = {
+            "total_node_count": 0,
+            "skipped_ss_node_count": 0,
+            "unsupported_node_count": 0,
+            "monolite_node_count": 0,
+        }
 
     @staticmethod
     def _service_id(value) -> str:
@@ -466,6 +463,7 @@ class MonoCloudClient:
         return plans
 
     def _fetch_v2_nodes(self, token: str, service_ids: list[str]) -> list[Node]:
+        self._reset_catalog()
         wanted = {self._service_id(i) for i in service_ids}
         if not wanted:
             return []
@@ -514,10 +512,142 @@ class MonoCloudClient:
             if service_id not in wanted:
                 continue
             for index, server in enumerate(group["servers"], start=1):
-                node = self._v2_node(server, service_id, index)
+                node = self._catalog_node(server, service_id, index, source="v2")
                 if node is not None:
                     nodes.append(node)
         return nodes
+
+    @staticmethod
+    def _ss_node_reason(server: dict, error: MonoCloudError) -> str:
+        if str(error) == "Unsupported MonoCloud Shadowsocks cipher.":
+            method = server.get("params", {}).get("method")
+            if not isinstance(method, str) or not method.strip():
+                return "该节点未提供 Shadowsocks 加密算法，无法生成配置。"
+            return "该节点使用的 Shadowsocks 加密算法暂不受支持，无法生成配置。"
+        return {
+            "Unsupported MonoCloud node parameters.": "节点使用了尚未支持的参数。",
+            "Unsupported MonoCloud node authentication options.": "节点使用了尚未支持的认证方式。",
+            "Invalid or unsupported Shadowsocks 2022 key.": "Shadowsocks 2022 密钥格式不受支持。",
+            "Unsupported MonoCloud UDP port options.": "节点使用了尚未支持的 UDP 端口设置。",
+        }.get(str(error), "节点连接参数不完整或无效。")
+
+    @staticmethod
+    def _node_identity(node: Node) -> tuple:
+        # Keep the same endpoint in different plans or with different credentials.
+        # Prefer the v2 name when the legacy API advertises the same connection.
+        return (
+            node.service_id,
+            node.server.lower().rstrip("."),
+            node.port,
+            node.cipher,
+            node.password,
+        )
+
+    def _supplement_legacy_nodes(
+        self, token: str, service_ids: list[str], nodes: list[Node]
+    ) -> list[Node]:
+        for service_id in dict.fromkeys(service_ids):
+            values = self._request(
+                "GET", f"/api/shadowsocks/{quote(service_id, safe='')}", token=token
+            )
+            if not isinstance(values, list):
+                raise MonoCloudError("Unexpected node response: expected a JSON array.")
+            for index, value in enumerate(values, start=1):
+                if not isinstance(value, dict):
+                    raise MonoCloudError("Invalid node entry in MonoCloud response.")
+                if value.get("enable", True) in (False, 0):
+                    continue
+                server = {
+                    "protocol": "shadowsocks",
+                    "alias": value.get("alias"),
+                    "host": value.get("hostname"),
+                    "port": value.get("port"),
+                    "params": {"method": value.get("encryption")},
+                    "auth": {"password": value.get("password")},
+                }
+                node = self._catalog_node(server, service_id, index, source="legacy")
+                if node is not None:
+                    nodes.append(node)
+        return nodes
+
+    def _catalog_node(
+        self, server, service_id: str, index: int, *, source: str
+    ) -> Node | None:
+        alias = server.get("alias") if isinstance(server, dict) else None
+        name = alias if isinstance(alias, str) and alias.strip() else f"node-{index}"
+        identity = None
+        node = None
+        try:
+            node = self._v2_node(server, service_id, index)
+        except MonoCloudError as exc:
+            if not isinstance(server, dict) or server.get("protocol") != "shadowsocks":
+                raise
+            reason = self._ss_node_reason(server, exc)
+            detail = NodeDetail(service_id, name, "Shadowsocks", reason, source=source)
+            host, port = _normalize_node_host(server.get("host")), server.get("port")
+            if host is not None and type(port) is int and 1 <= port <= 65535:
+                auth = server.get("auth")
+                if isinstance(auth, dict):
+                    auth = {k: v for k, v in auth.items() if v not in (None, "")}
+                udp_port = server.get("udp_port")
+                if type(udp_port) is int and udp_port in (0, port):
+                    udp_port = None
+                # Ignore display names, but retain every connection/auth option.
+                options = json.dumps(
+                    [
+                        server.get("params"),
+                        auth,
+                        udp_port,
+                        server.get("udp_port_range"),
+                    ],
+                    sort_keys=True,
+                )
+                identity = (
+                    service_id,
+                    "invalid-ss",
+                    host.lower().rstrip("."),
+                    port,
+                    reason,
+                    options,
+                )
+        else:
+            if node is not None:
+                identity = ("ss", *self._node_identity(node))
+                detail = NodeDetail(
+                    service_id,
+                    node.name,
+                    "Shadowsocks",
+                    f"加密算法：{node.cipher}。",
+                    exportable=True,
+                    source=source,
+                )
+            else:
+                protocol = {"monolite": "MonoLite", "papaya": "Papaya"}.get(
+                    server["protocol"], "其他协议"
+                )
+                detail = NodeDetail(
+                    service_id,
+                    name,
+                    protocol,
+                    "节点使用私有协议 MonoLite ，可能引起客户端报错。"
+                    if protocol == "MonoLite"
+                    else f"本软件尚未实现 {protocol} 的配置导出。",
+                    source=source,
+                )
+        if identity is not None:
+            if identity in self._seen_nodes:
+                return None
+            self._seen_nodes.add(identity)
+        self.node_details.append(detail)
+        self.node_counts["total_node_count"] += 1
+        if not detail.exportable:
+            if detail.protocol == "Shadowsocks":
+                self.node_counts["skipped_ss_node_count"] += 1
+            else:
+                self.node_counts["unsupported_node_count"] += 1
+                if detail.protocol == "MonoLite":
+                    self.node_counts["monolite_node_count"] += 1
+        return node
 
     @staticmethod
     def _v2_node(value, service_id: str, index: int) -> Node | None:

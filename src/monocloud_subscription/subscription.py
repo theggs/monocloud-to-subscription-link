@@ -8,6 +8,7 @@ from monocloud_subscription.monocloud import (
     AuthenticationError,
     MonoCloudClient,
     Node,
+    NodeDetail,
     Plan,
 )
 from monocloud_subscription.templates import fetch_template, load_template_snapshot
@@ -15,10 +16,15 @@ from monocloud_subscription.tokens import TokenStore
 
 
 def fetch_subscription_catalog(
-    config: Config, http: httpx.Client
+    config: Config,
+    http: httpx.Client,
+    *,
+    node_details: list[NodeDetail] | None = None,
 ) -> tuple[list[Plan], list[Node]]:
     """Fetch the available plans and nodes from one saved session."""
-    store = TokenStore(config.token_file)
+    store = TokenStore(
+        config.token_file, legacy_refresh_file=config.data_dir / "account-refresh.json"
+    )
     # One consistent account snapshot, including a possible rotating refresh.
     with store.locked():
         try:
@@ -30,6 +36,8 @@ def fetch_subscription_catalog(
         client = MonoCloudClient(config.monocloud, http, token_store=store)
         plans = client.fetch_plans(token)
         nodes = client.fetch_all_nodes(token, [plan.service_id for plan in plans])
+        if node_details is not None:
+            node_details.extend(client.node_details)
     return plans, nodes
 
 

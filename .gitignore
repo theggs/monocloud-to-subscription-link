@@ -2,6 +2,9 @@
 /.local/
 /.claude/
 /.env
+/config.toml
+/service.env
+/.deployment/
 /data/
 /compose.override.yaml
 

@@ -94,8 +94,8 @@ Configuration uses TOML. Supply its path explicitly with `--config`.
 | `token_file` | No | Token JSON path; defaults to `data_dir/token.json`. An explicit relative path resolves against the configuration file. |
 | `monocloud.base_url` | No | HTTPS API root; defaults to the researched MonoCloud API. |
 | `monocloud.api_version` | No | `v2` (default) or explicit `legacy`; no automatic downgrade. |
-| `monocloud.user_agent` | No | User-Agent header, default `MonocloudGO-1.5.0`. |
-| `monocloud.client_version` | No | X-Client-Version header, default `1.5.0`; an empty string omits it. |
+| `monocloud.user_agent` | No | User-Agent header, default `MonocloudGO-1.6.5`. |
+| `monocloud.client_version` | No | X-Client-Version header, default `1.6.5`; an empty string omits it. |
 | `monocloud.client_id`, `monocloud.client_secret` | For login/refresh | Private OAuth application credentials. |
 | `monocloud.response_key_id`, `monocloud.response_key` | For encrypted v2 nodes | Matching response key ID and standard-base64 32-byte shared key; supply both privately. |
 | `monocloud.request_context` | Deployment-dependent | Optional already-encoded `X-Request-Context`; not generated or fabricated by this service. |
@@ -139,7 +139,12 @@ review old explicit User-Agent/version overrides. Sign in again through the brow
 to obtain a refreshable session. Old access-token-only files remain readable; they
 cannot be refreshed without signing in again.
 
-The new account transport uses `/api/v2/services` and `/api/v2/servers`. For encrypted
+The account transport uses `/api/v2/services` and `/api/v2/servers`, then supplements
+each connectable plan from `/api/shadowsocks/{service_id}`. Nodes are merged within
+each plan by normalized host, port, cipher and password; matching connections keep
+their v2 names. Different plans and credentials remain distinct. This is an explicit
+supplement, not a fallback for failed v2 requests. Legacy request or catalog structure
+errors also fail the request rather than silently losing supplemental nodes. For encrypted
 server responses, configure `response_key_id` and `response_key` from your authorized
 private client research. Application secrets are intentionally absent from this
 repository. A fresh ephemeral X25519 key is used for each server-list request;
@@ -152,10 +157,26 @@ accepts explicit wire-format values but does not synthesize a native client's
 environment report. Missing required settings produce upstream errors; offline
 tests do not establish whether a particular deployment requires these headers.
 
-Only v2 `shadowsocks` nodes representable by the existing standard SS generator are
+Only `shadowsocks` nodes representable by the existing standard SS generator are
 exported. Mixed accounts keep their Shadowsocks nodes and omit other protocols,
 including MonoLite and Papaya. Each exported Shadowsocks node must pass validation
-for its connection fields, authentication options, and UDP settings. An account
+for its connection fields, authentication options, and UDP settings. Invalid or
+unsupported individual Shadowsocks records are omitted rather than blocking valid
+nodes. The management page links to all plan/node details, including exportable
+and omitted nodes, with separate node name, source, status and explanation columns.
+The status labels “正常” and “异常” describe configuration compatibility, not reachability.
+Each node shows its source in a dedicated column: “新版接口” for v2 and “旧版接口”
+for supplemental legacy nodes. Duplicate connections keep their v2 source.
+The management account card omits plan names and node counts. The last successful
+manual refresh time is saved atomically alongside the session in `token_file` and
+remains visible after page reloads and service restarts without contacting MonoCloud.
+Failed refreshes keep the previous success time; signed-out accounts show no time.
+Older `data_dir/account-refresh.json` timestamps are read for compatibility until
+the session is updated. A successful new login replaces credentials and clears the
+previous account's timestamp in one atomic write. Local status reads do not wait
+for the lock held by upstream catalog requests.
+Authentication/decryption and catalog structure errors
+still fail the request. An account
 needs at least one supported Shadowsocks node to generate a subscription. SS2022
 requires a single base64 PSK of the method-specific size.
 

@@ -12,8 +12,8 @@ data_dir = "data"
 [monocloud]
 base_url = "https://api.bluecloudworks.com"
 api_version = "v2" # Set "legacy" explicitly for the old service/Shadowsocks API.
-user_agent = "MonocloudGO-1.5.0"
-client_version = "1.5.0"
+user_agent = "MonocloudGO-1.6.5"
+client_version = "1.6.5"
 # Client credentials are required for login AND refresh-token requests.
 # Configure actual values privately; never commit them.
 # client_id = ""

@@ -10,6 +10,55 @@ from monocloud_subscription.tokens import TokenStore
 
 
 class TokenTests(unittest.TestCase):
+    def test_old_refresh_path_can_differ_from_token_directory(self):
+        self.path.parent.mkdir()
+        self.path.write_text(json.dumps({"access_token": "old-token"}))
+        metadata = Path(self.temp.name) / "account-refresh.json"
+        timestamp = "2026-01-01T00:00:00+00:00"
+        metadata.write_text(json.dumps({"refreshed_at": timestamp}))
+        store = TokenStore(self.path, legacy_refresh_file=metadata)
+        self.assertEqual(store.load_session().refreshed_at, timestamp)
+        store.save_session(store.load_session())
+        metadata.unlink()
+        self.assertEqual(store.load_session().refreshed_at, timestamp)
+
+    def test_refresh_time_and_account_are_one_atomic_record(self):
+        from monocloud_subscription.tokens import Session
+
+        timestamp = "2026-01-01T00:00:00+00:00"
+        original = Session("old-token", refreshed_at=timestamp)
+        self.store.save_session(original)
+        with patch(
+            "monocloud_subscription.tokens.os.replace", side_effect=OSError("synthetic")
+        ):
+            with self.assertRaises(ValueError):
+                self.store.save("new-token")
+        self.assertEqual(self.store.load_session(), original)
+        self.store.save("new-token")
+        self.assertIsNone(self.store.load_session().refreshed_at)
+
+    def test_old_refresh_metadata_is_read_only_until_session_is_updated(self):
+        self.path.parent.mkdir()
+        self.path.write_text(json.dumps({"access_token": "old-token"}))
+        legacy = self.path.parent / "account-refresh.json"
+        timestamp = "2026-01-01T00:00:00+00:00"
+        legacy.write_text(json.dumps({"refreshed_at": timestamp}))
+        self.assertEqual(self.store.load_session().refreshed_at, timestamp)
+        self.store.save_session(self.store.load_session())
+        legacy.write_text(json.dumps({"refreshed_at": "2026-02-01T00:00:00+00:00"}))
+        self.assertEqual(self.store.load_session().refreshed_at, timestamp)
+        self.store.save("new-token")
+        self.assertIsNone(self.store.load_session().refreshed_at)
+
+    def test_bad_refresh_metadata_does_not_invalidate_valid_credentials(self):
+        self.path.parent.mkdir()
+        for timestamp in ([], 123, "bad", "2026-01-01T00:00:00"):
+            self.path.write_text(
+                json.dumps({"access_token": "valid-token", "refreshed_at": timestamp})
+            )
+            self.assertEqual(self.store.load(), "valid-token")
+            self.assertIsNone(self.store.load_session().refreshed_at)
+
     def test_oversized_expiry_is_reported_as_invalid_storage(self):
         self.path.parent.mkdir()
         self.path.write_text(
