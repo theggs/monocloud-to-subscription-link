@@ -5,18 +5,25 @@ services:
     user: "${APP_UID:-10001}:${APP_GID:-10001}"
     restart: unless-stopped
     stop_grace_period: 35s
-    env_file:
-      - .local/service.env
+    environment:
+      MONOCLOUD_WEB_PASSWORD: "${MONOCLOUD_WEB_PASSWORD:?Set MONOCLOUD_WEB_PASSWORD in .env}"
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8080}:8080"
     volumes:
       - type: bind
-        source: ./.local/container.toml
+        source: ./config.toml
         target: /config/config.toml
         read_only: true
         bind:
           create_host_path: false
       - ${DATA_DIR:-subscription-data}:/data
+      - type: bind
+        source: ./templates
+        target: /templates
+        read_only: true
+        bind:
+          create_host_path: false
 
 volumes:
   subscription-data:

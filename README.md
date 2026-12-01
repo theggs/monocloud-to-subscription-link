@@ -30,6 +30,12 @@ restart persistence have been verified on iPhone. See
 
 ## Requirements and installation
 
+For Docker/NAS deployment, use Docker with the Compose plugin; see the
+[two-file deployment guide](docs/deployment.md#docker-compose). Host Python is
+not required.
+
+For direct Python execution and development:
+
 - Python 3.12 or newer.
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) for dependency and
   environment management.
@@ -48,30 +54,42 @@ development dependency.
 
 ## Quick start
 
+### Docker Compose / NAS
+
+Maintain just two configuration files in the deployment root: `.env` for the
+management password and deployment settings, and `config.toml` for MonoCloud
+credentials, response keys and application settings. Start with the
+[deployment guide](docs/deployment.md#first-startup), which also covers NAS
+ownership, existing-install migration and optional templates. Source files,
+examples and program-managed data do not need manual configuration.
+
+### Direct Python execution
+
 Copy the example and fill in your private `monocloud.client_id` and
-`monocloud.client_secret` (see [configuration](#configuration-and-private-data)):
+`monocloud.client_secret`, plus the v2 response keys when required (see
+[configuration](#configuration-and-private-data)). The direct-execution example
+uses host paths; the Compose example uses container paths.
 
 ```sh
-mkdir -p .local
-cp config.example.toml .local/config.toml
+cp config.example.toml config.toml
 ```
 
-Create `.local/service.env` with a management password you choose; replace the
+Create root `.env` with a management password you choose; replace the
 placeholder below:
 
 ```dotenv
-MONOCLOUD_WEB_PASSWORD=replace-with-your-own-private-password
+MONOCLOUD_WEB_PASSWORD='replace-with-your-own-private-password'
 ```
 
 Start the service:
 
 ```sh
-chmod 600 .local/config.toml .local/service.env
-uv run --env-file .local/service.env monocloud-subscription --config .local/config.toml serve
+chmod 600 config.toml .env
+uv run --env-file .env monocloud-subscription --config config.toml serve
 ```
 
 Open [http://127.0.0.1:8080](http://127.0.0.1:8080). The management username is
-`admin`; use the password you put in `.local/service.env`. Then follow the page's
+`admin`; use the password you put in `.env`. Then follow the page's
 steps from account login to **导入客户端**. Copy or download **仅代理** or
 **代理 + Tailscale**. You can import both and switch between them in the client.
 The page reads the saved session locally. Use **刷新账户与节点** to verify the
@@ -108,8 +126,8 @@ Configuration uses TOML. Supply its path explicitly with `--config`.
 | `tailscale.control_url` | No | Custom HTTPS control server URL, such as Headscale. |
 | `tailscale.routes` | No | Subnets the client should reach via the Tailnet; they must be advertised and authorized on other Tailnet devices. Default empty; no exit node or default route is configured. |
 
-With `.local/config.toml` and `data_dir = "data"`, the runtime data location is
-`.local/data/`, regardless of the process working directory. Absolute paths are
+With root `config.toml` and `data_dir = "data"`, the runtime data location is
+root `data/`, regardless of the process working directory. Absolute paths are
 also supported. Use an absolute configuration path when invoking the installed
 command from another directory.
 
@@ -225,7 +243,7 @@ management password setup, LAN addresses, HTTPS/reverse proxies and persistence.
 
 ```sh
 uv sync --locked
-uv run monocloud-subscription --config .local/config.toml check
+uv run monocloud-subscription --config config.toml check
 uv run python -m unittest discover -s tests -v
 uv run ruff check .
 uv run ruff format --check .
@@ -254,7 +272,7 @@ import httpx
 from monocloud_subscription.config import load_config
 from monocloud_subscription.subscription import generate_subscription
 
-config = load_config(Path(".local/config.toml"))
+config = load_config(Path("config.toml"))
 with httpx.Client() as http:
     subscription_yaml = generate_subscription(config, http)
 # Contains credentials: pass privately to the serving layer; do not print/log it.

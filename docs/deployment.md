@@ -6,126 +6,109 @@ selection and client import/update instructions belong to the management page's
 
 ## Docker Compose
 
-Requires Docker with the Compose plugin; host Python and uv are not needed.
-From the repository root:
+Docker with the Compose plugin is sufficient; host Python and uv are not needed.
+**Edit only these two files in the deployment root:**
+
+| File | What you configure |
+| --- | --- |
+| `.env` | Management password, published address/port, data location and runtime UID/GID. |
+| `config.toml` | MonoCloud OAuth credentials and v2 response keys, public URL, client/Tailscale settings and optional offline template selection. |
+
+Compose supplies the container's internal paths and mounts. Do not edit
+`compose.yaml` to enter credentials. Root `.env` and `config.toml` are ignored by
+Git and excluded from the image build context.
+
+### First startup
+
+From the repository root, for a **new installation**:
 
 ```sh
-mkdir -p .local
-chmod 700 .local
-cp deploy/config.example.toml .local/container.toml
+chmod 700 .
+mkdir -p templates
+cp deploy/compose.env.example .env
+cp deploy/config.example.toml config.toml
+chmod 600 .env
+chmod 644 config.toml
 ```
 
-Edit `.local/container.toml` to supply the private MonoCloud `client_id` and
-`client_secret`. Create `.local/service.env` containing your chosen management
-password (the same variable as direct execution):
+Keep the deployment directory private (`700`). The default container user is
+UID/GID `10001:10001`, so the mounted TOML must be readable by that user; `644`
+inside the private host directory provides that access. For the matching-owner
+NAS setup below, use `600` instead. Compose reads `.env` on the host; it explicitly
+passes only the management password and the explicitly supported trusted-proxy
+setting into the service, rather than forwarding the entire file.
 
-```dotenv
-MONOCLOUD_WEB_PASSWORD=replace-with-your-own-private-password
-```
-
-Keep the parent `.local` directory private. The mounted TOML must be readable by
-container UID 10001; the following uses file readability inside a private parent
-directory. The environment file is read by Compose, not the container user.
+Edit `.env` and replace its password placeholder. Single quotes preserve literal
+`$` characters in a password. For a password containing single quotes, use a
+double-quoted value and double each literal `$`, for example
+`MONOCLOUD_WEB_PASSWORD="example-$$value-'quoted"`. Do not reuse a password from
+an example. Compose refuses missing or empty management
+passwords. Edit `config.toml` to supply your private `monocloud.client_id`,
+`client_secret`, `response_key_id` and `response_key` as required by the upstream.
+Existing installations should use the migration section instead of replacing
+working configuration with examples.
 
 ```sh
-chmod 644 .local/container.toml
-chmod 600 .local/service.env
+docker compose config --quiet
 docker compose up -d --build
 ```
 
-Open `http://127.0.0.1:8080/`, authenticate as `admin` using the password you chose,
-then follow the page's steps: account, subscription contents, link and client import. The image installs locked
-production dependencies during build; startup does not install packages.
+Open `http://127.0.0.1:8080/` and authenticate as `admin` using the password from
+`.env`. Follow the management page from account login to **导入客户端**. Startup
+does not install packages; the image contains locked production dependencies.
 
-By default Compose publishes only on host loopback. For access from other devices on a
-trusted LAN, set `server.public_url` in `.local/container.toml` to the reachable host URL
-(for example `http://192.168.1.10:8080`), then run:
+By default the published port listens on host loopback. For a trusted LAN, set
+`BIND_ADDRESS=0.0.0.0` in `.env` and set `server.public_url` in `config.toml` to the
+reachable host URL, including the published `PORT`. The internal listener remains
+`0.0.0.0:8080`. For HTTPS, follow the reverse-proxy section below.
 
-```sh
-BIND_ADDRESS=0.0.0.0 docker compose up -d
+### Directory guide
+
+```text
+monocloud-to-subscription-link/
+  .env                  # EDIT: deployment settings and management password
+  config.toml           # EDIT: application settings and private API keys
+  compose.yaml          # supplied by the project; no private settings here
+  templates/            # optional official assets; empty is valid
+  data/                 # program-managed state, when DATA_DIR=./data
+  .deployment/          # deployer-managed version and verification records
+  deploy/               # example files; copying them is a first-install step
+  ...                   # project source, tests and documentation
 ```
 
-Keep those environment overrides on subsequent Compose commands; `PORT` can also
-change the published host port. The internal listen address remains `0.0.0.0:8080`.
-Use the actual published port in `public_url`. For HTTPS deployment, publish to
-the reverse proxy as appropriate and follow the transport section below.
-For persistent settings, copy `deploy/compose.env.example` to the project-root
-`.env` and edit it instead of repeating shell overrides. Compose reads `.env`
-for interpolation; `.local/service.env` separately supplies the management
-password to the service. Both private locations are ignored by Git.
+Do not edit `data/token.json` or `data/subscription.json` to configure the service.
+By default Compose uses the `subscription-data` named volume instead of host
+`data/`; it persists the complete `/data` directory. Keep the same Compose project
+name and storage location across upgrades so login sessions and subscription
+credentials remain stable. Do not use `docker compose down -v` on a live deployment.
 
-```sh
-docker compose logs --tail=50 subscription
-docker compose restart subscription   # after editing mounted TOML
-docker compose up -d --force-recreate # after editing service.env
-docker compose down                 # retains the named data volume
-```
+### Optional official templates
 
-The `subscription-data` named volume mounts the complete `/data` directory and
-preserves login tokens, subscription URL credentials and saved settings across
-container recreation. Do not use `down -v` unless deliberately discarding this
-state. Keep the same Compose project name when upgrading. Back up this volume
-privately. Do not mount individual JSON files: updates replace files atomically.
-For a host bind directory instead, grant UID/GID `10001:10001` write access first.
-Any custom `token_file` must also point into persisted writable storage.
-A fresh volume starts without an account login and creates a new subscription
-URL credential; it does not automatically import a direct installation's data.
-To migrate existing state, stop the old service, copy its complete data directory
-into the volume and set ownership to `10001:10001` before starting the container.
-Stop any existing listener on the same host port before switching deployments.
-
-The image runs as UID/GID `10001:10001`, with one Uvicorn process receiving stop
-signals directly. Uvicorn allows active requests up to 25 seconds to finish before
-cancelling them; Compose waits 35 seconds before force-killing the container.
-This is a bounded shutdown, not a guarantee that every long subscription generation
-finishes. It needs no privileged mode, TUN device, or server-side
-Tailscale daemon. Client `tailscale.state_dir` remains a client-side path.
-For an explicit official template snapshot, add a read-only directory mount at
-`/templates`, make its files readable by UID 10001, and enable the example's
-`template_dir` setting. No snapshot or private configuration is baked into the
-image. `.dockerignore` allowlists build inputs; Git ignore rules alone are
-insufficient for this ([Docker documentation](https://docs.docker.com/build/concepts/context/#dockerignore-files)).
-
-Without Compose, build with `docker build -t monocloud-subscription:local .` and
-run the same image with your environment file, read-only config mount, persistent
-`/data` volume and port publishing. The default command uses
-`/config/config.toml`; arguments can override it. Building follows the
-[uv Docker integration](https://docs.astral.sh/uv/guides/integration/docker/)
-using a separate build stage; uv and build sources are absent from the runtime.
-
-For a repeatable smoke check with disposable configuration and fake credentials:
-
-```sh
-docker build -t monocloud-subscription:local .
-uv run --locked python scripts/check_container.py
-```
-
-The check creates its own randomly named Compose project and deletes only its
-test volume afterward; it never uses your `.local` credentials or running service.
-It replaces the upstream login with a 12-second fake response to verify that
-an active request can complete during a normal Compose stop, then recreates the
-container to check persisted state.
-Add `--bind-data` to verify a host-directory mount using your current non-root
-UID/GID instead of the default named volume.
+The standard Compose file already mounts host `templates/` read-only at
+`/templates`. Keep the directory present even when it is empty. Normal operation
+fetches templates over HTTPS. To use an offline snapshot, put only the verified
+`update.json` and `Clash_ss` files there and enable `template_dir = "/templates"`
+in `config.toml`. No Compose override is needed. Make snapshot files readable by
+the container user; ownership matching permits mode `600`, otherwise use `644`
+inside the private host deployment directory. The same size/SHA-256 verification
+applies; snapshot refresh remains an operator responsibility. Assets and private
+configuration are never baked into the image.
 
 ### NAS: keep the deployment under ~/docker/
 
-Place the application checkout or release files in
-`~/docker/monocloud-to-subscription-link/`. Keep that directory private; create
-the configuration and service environment file as above. To keep runtime data
-beside Compose, use a bind directory with the NAS account's UID/GID:
+Use `~/docker/monocloud-to-subscription-link/` and the same two configuration
+files. After the first-install copies above, create private host storage and
+check the NAS account's IDs:
 
 ```sh
 cd ~/docker/monocloud-to-subscription-link
-mkdir -p data .local
-chmod 700 data .local
-cp deploy/compose.env.example .env
+mkdir -p data
+chmod 700 . data
 id -u
 id -g
 ```
 
-Set the following in `.env`, replacing the example UID/GID with the values
-printed by `id`:
+Edit the existing `.env`, retaining your management password, and set:
 
 ```dotenv
 BIND_ADDRESS=0.0.0.0
@@ -135,67 +118,105 @@ APP_UID=1000
 APP_GID=1000
 ```
 
-Set `server.public_url` in `.local/container.toml` to the NAS address and
-published port reachable by your clients. The application still uses `/data`
-inside the container. The service runs as the configured non-root UID/GID;
-using the directory owner's IDs avoids changing unrelated NAS permissions.
-With that matching owner, the mounted TOML can use mode `600` as well.
-Only override UID/GID alongside an appropriately owned bind directory; the
-default named volume is initialized for UID/GID 10001.
+Replace `1000` with the actual owner UID/GID. Set `server.public_url` in
+`config.toml` to the NAS URL reachable by clients. Keep `data_dir = "/data"`;
+Compose maps the NAS directory to that container path. Matching ownership lets
+the configuration, templates and data remain private without unrelated NAS
+permission changes.
 
 ```sh
-chmod 600 .env .local/container.toml .local/service.env
+chmod 600 .env config.toml
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
 
-On NAS systems where SSH's PATH omits the installed Docker CLI, add its actual
-installation directory to PATH for the session (for example `/usr/local/bin` on
-Synology). Do not change the Docker daemon or unrelated applications.
+If SSH's PATH omits Docker, add the actual installation directory for that
+session, for example `export PATH=/usr/local/bin:$PATH` on Synology.
 
-If an official-template snapshot is needed, keep it in `.local/templates/`, set
-`template_dir = "/templates"` in the TOML, and create a private
-`compose.override.yaml` alongside Compose:
+### Upgrades, backups and routine commands
 
-```yaml
-services:
-  subscription:
-    volumes:
-      - type: bind
-        source: ./.local/templates
-        target: /templates
-        read_only: true
-        bind:
-          create_host_path: false
+Back up `.env`, `config.toml`, persisted `/data`, any official `templates/` assets
+and deployer `.deployment/` records privately, outside the active deployment
+directory. Stop the service during a file-based state backup for a consistent
+snapshot. For a named volume, back up its contents rather than assuming `data/`
+exists. Preserve any custom `token_file` in the persistent mount as well.
+
+Update project/release files without overwriting the two configuration files,
+assets or runtime state. Keep the same Compose project name, then run
+`docker compose up -d --build`. For an image built elsewhere, verify its target
+architecture, transfer it with `docker save` / `docker load`, and run
+`docker compose up -d --no-build`. Keep NAS-wide Docker settings unchanged.
+
+For an amd64 NAS built from an ARM workstation, for example:
+
+```sh
+docker build --platform linux/amd64 -t monocloud-subscription:local .
 ```
 
-Compose automatically loads that override. Include only the verified official
-`update.json` and `Clash_ss` files; checks and operator refresh responsibilities
-remain unchanged. This override file is ignored by Git.
+Then stream that image over SSH to `docker load` on the NAS. Transfer only
+selected release files and explicitly required private state/configuration.
 
-Back up `data/`, `.local/` and `.env` privately. Update source/release files without
-overwriting those paths, then run `docker compose up -d --build`. An image built
-elsewhere must match the NAS architecture; transfer it with `docker save` /
-`docker load` and use `docker compose up -d --no-build`. For migrations, copy the
-saved token and subscription state into `data/` before the first start. Moving
-hosts changes the subscription base URL: clients need the new reachable URL,
-even when its secret path and Tailscale settings are preserved.
+```sh
+docker compose logs --tail=50 subscription
+docker compose restart subscription       # after changing existing TOML contents
+docker compose up -d --force-recreate      # after changing .env or replacing mounts
+docker compose down                       # retains data; do not add -v
+```
 
-For an amd64 NAS when building on an ARM workstation, use
-`docker build --platform linux/amd64 -t monocloud-subscription:local .`, then
-stream `docker save monocloud-subscription:local` over SSH to `docker load` on
-the NAS. This is also an alternative when registry or package downloads are
-slow on the NAS; it does not require changing daemon-wide registry settings.
-Transfer only the selected app configuration, token/state and optional official
-template separately from the source/image, rather than copying an entire local
-research/work directory.
+If an editor replaces `config.toml` atomically, recreate the container so its
+read-only file mount points at the new file. The image runs one Uvicorn process
+as a non-root user. Uvicorn gives active requests up to 25 seconds to finish and
+Compose allows 35 seconds before force-killing; very long generations can still
+be cancelled. It needs no privileged mode, TUN device or server-side Tailscale.
+Client Tailscale state belongs to the client.
 
-Verified with Linux amd64, Docker 24.0.2 and Compose 2.20.1: the host-directory
-UID/GID smoke check passed, followed by live management authentication, saved
-account verification, complete subscription generation and container recreation
-with the same login, subscription key and Tailscale setting. Deployment-specific
-addresses and credentials are not part of this repository.
+### Migrate the earlier split configuration
+
+Existing deployments may have `.local/container.toml`, `.local/service.env` and
+a template-only `compose.override.yaml`. Back up the working deployment before
+updating Compose; do not start a new data directory or overwrite private settings
+with example values.
+
+1. Stop only this service. Keep its project name, data location, UID/GID and port.
+   Run `chmod 700 .` in the deployment root before moving private files out of
+   `.local/` so other host users cannot read them.
+2. Copy the existing `.local/container.toml` to root `config.toml`, preserving
+   private values and container paths. Keep restrictive file permissions.
+3. Add the existing `MONOCLOUD_WEB_PASSWORD` assignment from `.local/service.env`
+   to root `.env`, retaining the previous deployment settings and literal password.
+   Keep only one active assignment; do not execute or print these files.
+4. Move `.local/templates/` to `templates/`; create an empty directory if no
+   snapshot was configured. The configured in-container `/templates` stays the same.
+5. Move deployment revision/status records to `.deployment/`. Retire the old
+   private files and template-only override into the private backup. Inspect any
+   customized override before retiring it; retain unrelated intentional settings.
+6. Install the new `compose.yaml`, run `docker compose config --quiet`, then
+   `docker compose up -d --no-build` with the existing image.
+7. Verify management authentication, account/node refresh, unchanged subscription
+   credentials/Tailscale choice and all subscription downloads. If verification
+   fails, restore the previous files and mounts from backup and restart the prior
+   deployment. Keep the backup until the reorganized service has been verified.
+
+### Disposable container checks
+
+```sh
+docker build -t monocloud-subscription:local .
+uv run --locked python scripts/check_container.py
+uv run --locked python scripts/check_container.py --bind-data
+```
+
+These checks use fake credentials, disposable configuration and a random Compose
+project. They remove only their own test volume, never the live deployment's
+state. They cover required/literal passwords, non-root operation, read-only
+config/templates, a 12-second in-flight login during graceful shutdown and
+persisted login/subscription state after recreation.
+
+Without Compose, run the same image with an explicit environment file, read-only
+configuration mount and persistent `/data`. The default command uses
+`/config/config.toml`. `.dockerignore` allowlists image inputs; Git ignores alone
+do not prevent secrets entering builds. The multi-stage build leaves uv, build
+sources and development tools out of the runtime image.
 
 ## Management credentials
 
@@ -205,8 +226,9 @@ the management page and APIs and is separate from MonoCloud account login and th
 random subscription URL credential.
 
 Supply the value through your deployment's private process environment. For the
-README's uv example, create `.local/service.env` with the chosen value, restrict
-its permissions, and let `uv run --env-file .local/service.env` load it. The file is
+README's direct Python example, put it in root `.env`, restrict that file's
+permissions, and let `uv run --env-file .env` load it. Compose uses the same
+variable in root `.env`. The file is
 ignored by Git. Direct execution, a container or a process manager can supply the
 same environment variable using their own private environment mechanism. Do not
 put real passwords in committed files or process command-line arguments.
@@ -264,8 +286,9 @@ When using an HTTPS reverse proxy:
 - Set `MONOCLOUD_WEB_PASSWORD` on the backend regardless of its bind address.
 - Forward the original `Host` and set `X-Forwarded-Proto`.
 - Uvicorn trusts forwarded headers from loopback by default. For a proxy elsewhere,
-  set `FORWARDED_ALLOW_IPS` to its specific trusted address; do not trust arbitrary
-  client-supplied forwarded headers.
+  set `FORWARDED_ALLOW_IPS` in root `.env` to its specific trusted address and
+  recreate the container. Compose explicitly forwards this setting; do not trust
+  arbitrary client-supplied forwarded headers or use `*`.
 - Preserve matching scheme/hostname/effective port for the management Origin check.
 - Do not cache responses or record secret subscription paths/configuration bodies
   in the proxy's access/debug logs. Application access logs are disabled, and

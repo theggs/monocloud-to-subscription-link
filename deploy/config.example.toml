@@ -1,6 +1,8 @@
-# Copy to .local/container.toml. Mount it read-only at /config/config.toml.
+# Copy to root config.toml. This is the only application configuration to edit.
+# Compose mounts it read-only at /config/config.toml.
 data_dir = "/data"
-# Optional official snapshot: mount the directory read-only at /templates.
+# Optional official snapshot: place update.json and Clash_ss in host templates/.
+# Compose already mounts that directory read-only; no override file is needed.
 # template_dir = "/templates"
 
 [monocloud]

@@ -27,9 +27,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="subscription-container-") as directory:
         temporary = Path(directory)
-        private = temporary / ".local"
-        private.mkdir(mode=0o700)
-        config = private / "container.toml"
+        config = temporary / "config.toml"
         config.write_text(
             (root / "deploy/config.example.toml")
             .read_text()
@@ -38,12 +36,13 @@ def main():
                 '[monocloud]\nclient_id = "fixture-client"\nclient_secret = "fixture-secret"\n',
             )
         )
-        # Writable file under a private parent: only the read-only mount should
-        # prevent writes inside the container, not host-file ownership/mode.
+        # Only the read-only mount, not file mode, should prevent container writes.
         config.chmod(0o666)
-        # Constructed fixture, never an actual account or management credential.
-        (private / "service.env").write_text("MONOCLOUD_WEB_PASSWORD=container-test\n")
-        (private / "service.env").chmod(0o600)
+        (temporary / "templates").mkdir()
+        (temporary / "templates" / "probe").write_text("template mount fixture")
+        # Constructed fixture with characters that must survive .env parsing.
+        password = "container-$value-'quoted"
+        env_file = temporary / ".env"
         compose = (root / "compose.yaml").read_text()
         compose = compose.replace("build: .", f"build: {json.dumps(str(root))}")
         compose = compose.replace("monocloud-subscription:local", args.image)
@@ -75,14 +74,22 @@ raise SystemExit(main(['--config', '/config/config.toml', 'serve']))
         uid, gid = (os.getuid(), os.getgid()) if args.bind_data else (10001, 10001)
         if args.bind_data:
             (temporary / "data").mkdir(mode=0o700)
-        environment = dict(
-            os.environ,
-            BIND_ADDRESS="127.0.0.1",
-            PORT=str(port),
-            APP_UID=str(uid),
-            APP_GID=str(gid),
-            DATA_DIR="./data" if args.bind_data else "subscription-data",
+        settings = (
+            f"BIND_ADDRESS=127.0.0.1\nPORT={port}\nAPP_UID={uid}\nAPP_GID={gid}\n"
+            f"DATA_DIR={'./data' if args.bind_data else 'subscription-data'}\n"
+            "FORWARDED_ALLOW_IPS=192.0.2.10\nDEPLOYMENT_ONLY_SENTINEL=fixture\n"
         )
+        environment = os.environ.copy()
+        for name in (
+            "BIND_ADDRESS",
+            "PORT",
+            "APP_UID",
+            "APP_GID",
+            "DATA_DIR",
+            "MONOCLOUD_WEB_PASSWORD",
+            "FORWARDED_ALLOW_IPS",
+        ):
+            environment.pop(name, None)
         command = ["docker", "compose", "-p", f"container-check-{secrets.token_hex(4)}"]
 
         def run(*arguments):
@@ -100,7 +107,7 @@ raise SystemExit(main(['--config', '/config/config.toml', 'serve']))
         def request(path, *, authenticated=True, data=None, timeout=2):
             headers = {}
             if authenticated:
-                value = base64.b64encode(b"admin:container-test").decode()
+                value = base64.b64encode(f"admin:{password}".encode()).decode()
                 headers["Authorization"] = f"Basic {value}"
             if data is not None:
                 headers.update({"Content-Type": "application/json", "Origin": origin})
@@ -119,6 +126,20 @@ raise SystemExit(main(['--config', '/config/config.toml', 'serve']))
             raise RuntimeError("Container did not become ready")
 
         try:
+            for value in ("", "MONOCLOUD_WEB_PASSWORD=\n"):
+                env_file.write_text(settings + value)
+                result = subprocess.run(
+                    command + ["config", "--quiet"],
+                    cwd=temporary,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                )
+                assert result.returncode != 0, "Missing password accepted"
+                assert "MONOCLOUD_WEB_PASSWORD" in result.stderr
+            escaped = json.dumps(password.replace("$", "$$"))
+            env_file.write_text(settings + f"MONOCLOUD_WEB_PASSWORD={escaped}\n")
+            env_file.chmod(0o600)
             run("config", "--quiet")
             run("up", "-d", "--no-build")
             assert "Clash Mi" in wait_ready().decode()
@@ -139,12 +160,22 @@ assert os.getuid() != 0
 assert not Path('/app/.local').exists()
 assert not Path('/app/src').exists()
 assert importlib.util.find_spec('ruff') is None
+assert os.environ['FORWARDED_ALLOW_IPS'] == '192.0.2.10'
+assert 'DEPLOYMENT_ONLY_SENTINEL' not in os.environ
+assert Path('/templates/probe').read_text() == 'template mount fixture'
+assert not Path('/templates/update.json').exists()
 try:
     Path('/config/config.toml').write_text('must not be writable')
 except OSError as error:
     assert error.errno == errno.EROFS
 else:
     raise AssertionError('Configuration is writable')
+try:
+    Path('/templates/probe').write_text('must not be writable')
+except OSError as error:
+    assert error.errno == errno.EROFS
+else:
+    raise AssertionError('Templates are writable')
 store = TokenStore(Path('/data/token.json'))
 store.save('fixture-token')
 store.save('fixture-token-updated')
@@ -209,10 +240,13 @@ assert Path('/data/token.json').stat().st_mode & 0o777 == 0o600
                 "assert TokenStore(Path('/data/token.json')).load() == 'fixture-token-updated'",
             )
             print(
-                "PASS: auth, UI, non-root, read-only config, atomic token writes, "
+                "PASS: two-file config, required/literal password, auth, UI, "
+                "non-root, read-only config/templates, atomic token writes, "
                 "persistent URL/settings/token, in-flight graceful stop"
             )
         finally:
+            # A config failure must not prevent cleaning up this disposable project.
+            env_file.write_text(settings + "MONOCLOUD_WEB_PASSWORD=cleanup-fixture\n")
             run("down", "-v")  # Only this randomly named disposable project.
 
 

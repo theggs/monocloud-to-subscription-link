@@ -4,8 +4,9 @@
 /.env
 /config.toml
 /service.env
-/.deployment/
 /data/
+/templates/
+/.deployment/
 /compose.override.yaml
 
 # Python environments, caches, and build output.

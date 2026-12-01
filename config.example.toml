@@ -1,5 +1,6 @@
 # Relative paths are resolved against this configuration file's directory.
-# Copy this file to .local/config.toml to keep private settings out of Git.
+# Direct Python execution: copy to root config.toml (ignored by Git).
+# Docker Compose: use deploy/config.example.toml instead, for container paths.
 data_dir = "data"
 
 # Optional explicit official template snapshot (no automatic fallback/refresh).
